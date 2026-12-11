@@ -169,6 +169,24 @@ def replay_comparators():
         db.execute("INSERT INTO ci VALUES ('a', 1)")
         if {k for k, v in call(db, query, variants).items() if v["accepted"]} != {"A", "a"}:
             raise ValueError("case-sensitive legal peer membership changed")
+        # Written ORDER BY modifiers override session defaults; omitted ones follow them.
+        db.execute("CREATE TABLE nl (v VARCHAR, k INTEGER); "
+                   "INSERT INTO nl VALUES ('null', NULL), ('one', 1), ('two', 2)")
+        variants = {value: pa.table({"v": [value]}) for value in ("null", "one", "two")}
+        for session, query, native in (
+            ("SET default_null_order='NULLS_FIRST'", "SELECT v FROM nl ORDER BY k NULLS LAST LIMIT 1", "one"),
+            ("SET default_null_order='NULLS_FIRST'", "SELECT v FROM nl ORDER BY k LIMIT 1", "null"),
+            ("SET default_null_order='NULLS_LAST'; SET default_order='DESC'",
+             "SELECT v FROM nl ORDER BY k ASC LIMIT 1", "one"),
+            ("SET default_null_order='NULLS_LAST'; SET default_order='DESC'",
+             "SELECT v FROM nl ORDER BY k LIMIT 1", "two"),
+        ):
+            db.execute(session)
+            if db.execute(query).fetchall() != [(native,)]:
+                raise ValueError("native session ordering differs from the pinned DuckDB behavior")
+            if {k for k, v in call(db, query, variants).items() if v["accepted"]} != {native}:
+                raise ValueError("written or session ORDER BY modifiers were not preserved")
+        db.execute("SET default_null_order='NULLS_LAST'; SET default_order='ASC'")
 
 
 def replay_native_archive(bindings, system_python, scratch, timeout):

@@ -5,11 +5,61 @@ from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
+import re
 import runpy
 
 import duckdb
 import sqlglot
 from sqlglot import exp
+from sqlglot.dialects.duckdb import DuckDB
+
+
+class _DuckDBNullsSmall(DuckDB):
+    """DuckDB parsing that resolves an omitted NULLS clause as if NULL sorted lowest."""
+
+    NULL_ORDERING = "nulls_are_small"
+
+
+class _DuckDBNullsLarge(DuckDB):
+    """DuckDB parsing that resolves an omitted NULLS clause as if NULL sorted highest."""
+
+    NULL_ORDERING = "nulls_are_large"
+
+
+def written_null_placement(query, ordered_keys):
+    """Return NULLS FIRST (True), NULLS LAST (False) or omitted (None) per top-level sort key.
+
+    sqlglot fills an omitted NULLS clause from the dialect default and, when generating
+    DuckDB SQL, drops a written clause equal to that default. The session setting
+    default_null_order decides omitted clauses natively, so the two cases must stay apart.
+    The DuckDB dialect never infers NULLS FIRST, so a parsed True is always written. Only a
+    written NULLS LAST looks omitted; one reparse whose default puts NULL first for that
+    key's direction separates them, and it is skipped unless the text can contain NULLS LAST.
+    """
+    placements = [True if key.args.get("nulls_first") else None for key in ordered_keys]
+    if not (re.search(r"\bnulls\b", query, re.IGNORECASE) and re.search(r"\blast\b", query, re.IGNORECASE)):
+        return placements
+    for dialect, descending in ((_DuckDBNullsSmall, False), (_DuckDBNullsLarge, True)):
+        targets = [index for index, placement in enumerate(placements)
+                   if placement is None and bool(ordered_keys[index].args.get("desc")) == descending]
+        if not targets:
+            continue
+        reparsed = sqlglot.parse_one(query, read=dialect).args["order"].expressions
+        if len(reparsed) != len(ordered_keys):
+            raise ValueError("top-level ORDER BY differs between null-placement parses")
+        for index in targets:
+            if not reparsed[index].args.get("nulls_first"):
+                placements[index] = False
+    return placements
+
+
+def session_faithful_key(name, ordered, nulls_first):
+    """Render a rank key with exactly the direction and NULL placement written in the source."""
+    desc = ordered.args.get("desc")
+    text = name + (" DESC" if desc else " ASC" if desc is False else "")
+    if nulls_first is not None:
+        text += " NULLS FIRST" if nulls_first else " NULLS LAST"
+    return text
 
 
 def integer(construct, default):
@@ -57,6 +107,7 @@ def compile_window(query, projected_names=None):
     value_columns = tuple(f"__pvl_projection_{position}" for position in range(1, len(projections) + 1))
     projected_keys = []
     rank_columns, ranked = [], []
+    placements = written_null_placement(query, order.expressions)
     for index, ordered in enumerate(order.expressions, 1):
         key = ordered.this
         if isinstance(key, exp.Literal) and key.is_int:
@@ -70,9 +121,7 @@ def compile_window(query, projected_names=None):
             raise ValueError("explicit collation needs a separate peer rule")
         name = f"__pvl_rank_key_{index}"
         rank_columns.append(name)
-        item = ordered.copy()
-        item.set("this", exp.column(name))
-        ranked.append(item.sql(dialect="duckdb"))
+        ranked.append(session_faithful_key(name, ordered, placements[index - 1]))
         if distinct:
             matches = [position for position, item in enumerate(projections, 1)
                        if item.unalias().unnest() == key.unnest()]

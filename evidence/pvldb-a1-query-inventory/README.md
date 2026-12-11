@@ -75,6 +75,27 @@ receipts, and `python -B summarize_controls.py .` checks them against the
 original decisions. Projection strings use exact value identity, while
 rank peers continue to follow the source order.
 
+## Session-faithful ORDER BY modifiers
+
+Earlier versions of `cutoffs.py` (through commit `f0f4f28`) regenerated each
+top-level sort key through sqlglot, which drops a written `NULLS LAST`
+because it equals DuckDB's built-in default. DuckDB resolves omitted
+modifiers from the session settings `default_null_order` and `default_order`,
+so under a non-default session the compiled window could disagree with the
+native query. With `SET default_null_order='NULLS_FIRST'`, the query
+`SELECT v FROM t ORDER BY k NULLS LAST LIMIT 1` over the rows `('null', NULL)`
+and `('one', 1)` returns `one`, but the check rejected `one` and accepted
+`null`. The compiler now keeps every written direction and NULL placement
+and leaves omitted ones to the session. `replay.py --comparators` checks
+both cases under non-default sessions.
+
+Every receipt and count in this directory was produced in DuckDB's default
+session. For all 116 TPC-H, TPC-DS and ClickBench windows the corrected
+compiler emits byte-identical SQL to the earlier one, so none of them change.
+The benchmark queries contain no written `NULLS LAST`, so the fix adds no
+parsing work for them and the archived validator timings still describe the
+same compiled SQL.
+
 ```sh
 python -IB select_audit.py INVENTORY.json | cmp - HUMAN-AUDIT-QUEUE.tsv
 ```
